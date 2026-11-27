@@ -298,6 +298,128 @@ def main():
     codes = {i["entrance"]["code"] for i in f["items"] if i.get("entrance")}
     check("K1+820 的 E02 进入实际封闭入口告知清单", "E02" in codes)
 
+    # ============================================================ 12. 跨承包商分段交接
+    print("== 12. 跨承包商分段交接（四层范围/接口/并发/撤回/迟到/撤场） ==")
+    st, hb = req("GET", "/api/handover/board", td)
+    check("交接看板 /api/handover/board 可访问", st == 200)
+
+    def lane(seg, name):
+        return [(r["start"], r["end"]) for r in seg["lanes"][name]]
+
+    main_hv = next(s for s in hb["segments"] if s["code"] == "JD-2026-05")
+    check("四层范围·批准占道 900–2100", lane(main_hv, "approved") == [(900, 2100)])
+    check("四层范围·已验收基层 1000–2000", lane(main_hv, "accepted_base") == [(1000, 2000)])
+    check("四层范围·下游已接收仅西半", lane(main_hv, "received_pave") == [(1000, 1500)])
+    check("四层范围·实际铺面 1020–1420", lane(main_hv, "actual_pave") == [(1020, 1420)])
+    check("可开工范围=西半 1000–1500", lane(main_hv, "startable_pave") == [(1000, 1500)])
+    cmp_ = main_hv["comparison"]
+    check("题眼时间 西半10:00 / 整段14:00",
+          cmp_["first_ready_at"].endswith("10:00") and cmp_["whole_ready_at"].endswith("14:00"))
+
+    # 种子东半交接单：缺乙方接口结论 → 签收被接口规则阻挡
+    east_ho = next(h for h in main_hv["handovers"] if h["code"] == "JJ-E-1410")
+    st, d = req("POST", f"/api/handover/handovers/{east_ho['id']}/sign", td, {})
+    check("东半签收因共同接口结论未齐被 409", st == 409
+          and d["detail"]["blockers"]["interfaces"])
+    jk = main_hv["interfaces"][0]
+    st, d = req("POST", f"/api/handover/interfaces/{jk['id']}/conclusions", td,
+                {"side": "b", "result": "pass", "party_name": "铺面承包商",
+                 "inspector_name": "陆青", "note": "共同接口复核合格"})
+    check("补齐乙方合格结论后接口 passed", st == 200 and d["status"] == "passed")
+    st, _ = req("POST", f"/api/handover/handovers/{east_ho['id']}/sign", td,
+                {"sign_note": "东半资料与接口齐全，签收"})
+    check("东半随后可签收", st == 200)
+    hb = req("GET", "/api/handover/board", td)[1]
+    main_hv = next(s for s in hb["segments"] if s["code"] == "JD-2026-05")
+    check("东半签收后下游已接收扩为 1000–2000",
+          lane(main_hv, "received_pave") == [(1000, 2000)])
+
+    # 六大剧本服务级自检（每个剧本逐步断言规则）
+    st, sr = req("POST", "/api/handover/scenarios/run", td, {})
+    total_steps = sum(len(s["steps"]) for s in sr.get("scenarios", []))
+    check(f"六大交接剧本自检全部符合预期（{total_steps} 个逐步断言）",
+          st == 200 and sr.get("all_ok") is True,
+          "" if sr.get("all_ok") else json.dumps(
+              [(s["key"], [x for x in s["steps"] if not x["ok"]]) for s in sr["scenarios"]],
+              ensure_ascii=False))
+
+    # 真实 HTTP：缺一份检验 → 409 且指出 deflection
+    st, d = req("POST", "/api/handover/segments", td,
+                {"name": "HTTP缺检验段", "start_m": 700, "end_m": 900, "boundaries": []})
+    sid_miss = d["id"]
+    req("POST", "/api/handover/completions", td,
+        {"segment_id": sid_miss, "inspections": [{"kind": "compaction", "report_no": "X"}]})
+    hid_miss = req("POST", "/api/handover/handovers", td,
+                   {"segment_id": sid_miss, "mode": "whole"})[1]["id"]
+    st, d = req("POST", f"/api/handover/handovers/{hid_miss}/sign", td, {})
+    check("HTTP 缺一份检验签收 409", st == 409
+          and any(x["kind"] == "deflection"
+                  for x in d["detail"]["blockers"]["missing_inspections"]))
+
+    # 真实 HTTP：跨界作业先撞占道授权，批新增范围后转为作业面门禁
+    st, d = req("POST", "/api/handover/segments", td,
+                {"name": "HTTP跨界段", "start_m": 400, "end_m": 650, "boundaries": []})
+    sid_cross = d["id"]
+    req("POST", "/api/handover/completions", td, {
+        "segment_id": sid_cross,
+        "inspections": [{"kind": "compaction"}, {"kind": "deflection"}]})
+    hid_cross = req("POST", "/api/handover/handovers", td,
+                    {"segment_id": sid_cross, "mode": "whole"})[1]["id"]
+    req("POST", f"/api/handover/handovers/{hid_cross}/sign", td, {})
+    st, d = req("POST", "/api/handover/actual-works", td,
+                {"segment_id": sid_cross, "trade": "pave", "start_m": 350, "end_m": 420})
+    check("跨界作业先被 OUTSIDE_OCCUPANCY 拦截",
+          st == 409 and d["detail"]["code"] == "OUTSIDE_OCCUPANCY")
+    req("POST", "/api/handover/grants", td,
+        {"segment_id": sid_cross, "road_id": 1, "start_m": 300, "end_m": 400,
+         "approval_no": "XZ-HTTP-1", "reason": "新增西侧范围"})
+    st, d = req("POST", "/api/handover/actual-works", td,
+                {"segment_id": sid_cross, "trade": "pave", "start_m": 350, "end_m": 420})
+    check("取得新增范围后改由作业面接收状态拦截（FACE_NOT_READY）",
+          st == 409 and d["detail"]["code"] == "FACE_NOT_READY")
+
+    # 真实 HTTP 并发：两个下游同时签收同一区段，必须一成一拒
+    from concurrent.futures import ThreadPoolExecutor
+    hbc = req("GET", "/api/handover/board", td)[1]
+    cm = {c["code"]: c["id"] for c in hbc["contractors"]}
+    sid_race = req("POST", "/api/handover/segments", td,
+                   {"name": "HTTP并发双接段", "start_m": 3200, "end_m": 3500,
+                    "boundaries": []})[1]["id"]
+    req("POST", "/api/handover/completions", td, {
+        "segment_id": sid_race,
+        "inspections": [{"kind": "compaction"}, {"kind": "deflection"}]})
+    race_h1 = req("POST", "/api/handover/handovers", td,
+                  {"segment_id": sid_race, "to_contractor_id": cm["HV-PAVE"]})[1]["id"]
+    race_h2 = req("POST", "/api/handover/handovers", td,
+                  {"segment_id": sid_race, "to_contractor_id": cm["HV-PAVE2"]})[1]["id"]
+
+    def _sign(hid):
+        return req("POST", f"/api/handover/handovers/{hid}/sign", td, {})
+
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        race_results = list(ex.map(_sign, [race_h1, race_h2]))
+    race_ok = [r for r in race_results if r[0] == 200]
+    race_409 = [r for r in race_results
+                if r[0] == 409 and r[1]["detail"]["code"] in
+                ("ALREADY_RECEIVED", "HANDOVER_NOT_READY")]
+    check("并发双接同一区段：恰好一个成功", len(race_ok) == 1, str([r[0] for r in race_results]))
+    check("并发双接同一区段：另一个被唯一责任规则 409", len(race_409) == 1)
+    hb2 = req("GET", "/api/handover/board", td)[1]
+    race_seg = next(s for s in hb2["segments"] if s["id"] == sid_race)
+    check("并发后该区段 signed 交接单唯一",
+          len([h for h in race_seg["handovers"] if h["status"] == "signed"]) == 1)
+
+    # 旧承包商迟到完工记录：late 且检验 ignored，接收范围不变
+    st, d = req("POST", "/api/handover/completions", td, {
+        "segment_id": sid_race, "note": "很晚才补交",
+        "completed_at": "2026-01-01T08:00:00",
+        "inspections": [{"kind": "compaction", "report_no": "LATE"}]})
+    check("迟到完工包标记 late", st == 200 and d.get("disposition") == "late")
+    race_seg = next(s for s in req("GET", "/api/handover/board", td)[1]["segments"]
+                    if s["id"] == sid_race)
+    late_comp = next(c for c in race_seg["completions"] if c["disposition"] == "late")
+    check("迟到包检验一律 ignored", all(i["status"] == "ignored" for i in late_comp["inspections"]))
+
     print(f"\n结果：{PASS} 通过，{FAIL} 失败")
     sys.exit(1 if FAIL else 0)
 

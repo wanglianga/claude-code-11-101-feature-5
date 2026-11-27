@@ -10,7 +10,7 @@
 ## 1. 一键启动（Docker Compose）
 
 ```bash
-cd /workspace/101
+cd /workspace/101-feature-5
 docker compose up --build
 ```
 
@@ -41,7 +41,7 @@ PGPASSWORD=ccdev /opt/postgresql-18/bin/psql -h 127.0.0.1 -U ccdev -d ccdev \
   -c "CREATE DATABASE highway101;"   # 已存在则忽略报错
 
 # 2) 后端
-cd /workspace/101/backend
+cd /workspace/101-feature-5/backend
 /opt/python-3.12/bin/python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt \
   -i https://pypi.tuna.tsinghua.edu.cn/simple
@@ -50,7 +50,7 @@ DATABASE_URL="postgresql+psycopg://ccdev:ccdev@127.0.0.1:5432/highway101" \
   .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000
 
 # 3) 前端（另开一个终端）
-cd /workspace/101/frontend
+cd /workspace/101-feature-5/frontend
 /opt/node-22/bin/npm install --registry=https://registry.npmmirror.com
 /opt/node-22/bin/npm run dev
 # 打开 http://127.0.0.1:5180 （/api 自动代理到 127.0.0.1:8000）
@@ -69,6 +69,12 @@ cd /workspace/101/frontend
 | 班组长（一班） | `crew` | 王强 | A/B 班组签到、人员清点、设备撤离、撤场登记 |
 | 班组长（三班） | `crew3` | 陈丽 | C（第三车道）班组 |
 | 复核员 | `reviewer` | 郑衡 | 通车前核查并签发（必须是另一个人，不能是批准调度员） |
+| 基层承包商 | `hbase` | 赵培基 | 云岭基层工程有限公司，提交基层完成范围/检验/资料 |
+| 铺面承包商 | `hpave` | 陆青 | 黑亮铺装工程有限公司，接收基层面并实际铺面 |
+| 第二铺面单位 | `hpave2` | 唐捷 | 宏途第二摊铺项目部，专用于“两个下游同时接同一区段” |
+| 标线承包商 | `hmark` | 白画 | 顺标标线工程有限公司，最终标线与撤场 |
+
+> 承包商账号为 feature-5 新增；现场员 `field`、调度员 `dispatcher` 也可在“🤝 跨承包商分段交接”页代办全部操作。
 
 登录页可点击账号卡片快速填充。
 
@@ -143,6 +149,75 @@ revoked ──重新核发──▶ approved（R+1，清单全部重新确认；
 
 ---
 
+## 4A. 跨承包商分段交接（feature-5 新增）
+
+基层、铺面、标线由不同承包商施工。调度员不能把“前一家工单关闭”当成整段已交给下一家；
+本特性以**带坐标的施工段 + 可独立验收区段（lot）+ 工序链 base→pave→mark** 为核心，
+所有规则由后端强制（`app/services/handover.py`），并在“🤝 跨承包商分段交接”页全部可操作。
+
+### 4A.1 题眼算例（种子 `JD-2026-05`）
+
+基层段 **K1+000–K2+000（1000–2000m）** 划分为两个可独立验收区段：
+
+| 区段 | 检验合格 | 交接方式 | 下游开工 | 交接单 |
+| --- | --- | --- | --- | --- |
+| 西半 1000–1500 | **10:00** | 分段：10:20 先签收 | 西半 10:20 后即可铺面（种子已有实际铺面 1020–1420） | 1 张 |
+| 东半 1500–2000 | **14:00** | 分段：共同接口 K1+500 双方结论齐后签收 | 东半随后开工 | 1 张 |
+| 整段 1000–2000 | 14:00（等东半） | 整段：14:10 一次接收（对照段 `JD-2026-Z` 4500–5000 已种子化） | 最早 14:10 | 1 张 |
+
+两种方式质量门槛相同：**必需检验一份不能缺、共同接口未形成双方合格结论不能穿越、未闭严重缺陷阻挡依赖区段**；
+差异只在等待时间与交接单数量，页面“整段 vs 分段对比”卡按检验时间实时计算。
+
+### 4A.2 四层范围分别显示（不允许互相替代）
+
+交接页 SVG 与 `/api/handover/board` 的 `segments[].lanes` 分别给出：
+
+1. **批准的占道范围** `approved`：来自 `hv_occupancy_grants`（初始批准 + “新增范围”）；
+2. **已验收范围** `accepted_base/pave/mark`：该工序全部必需检验种类在区间上均有 `valid+pass` 结论；
+3. **已被下游接收范围** `received_pave/mark`：存在 `signed` 交接单覆盖的区间；
+4. **实际作业范围** `actual_pave/mark`：只增不改不删的事实记录。
+
+另有 **允许开工范围** `startable_pave/mark` = 已接收 − 未闭环严重缺陷影响 − 待处置/停工令条带。
+登记实际作业时后端依次强制：
+
+- `OUTSIDE_OCCUPANCY`：超出批准占道范围 → 必须先批准“新增范围”，**同一项目不自动授权跨界进入**；
+- `FACE_NOT_READY`：未被下游接收 / 被缺陷或停工令阻挡；若作业区间**穿越**未合格共同接口桩号，
+  还会返回 `interface_blocks`（接口门禁，做到“不能为提早开工跳过共同接口测试”）。
+
+系统只回答“具体哪一段可接收/可开工”，从不使用面积完成比例。
+
+### 4A.3 五个规定验证剧本如何落地
+
+| 剧本 | 后端规则与接口 | 自动化验证 |
+| --- | --- | --- |
+| **西半已接收后东半接口失败** | 接口 K1+500 须甲乙双方结论；任一方不合格→`failed` 并在桩号 ±25m 生成接口缺陷，缺陷影响只与已接收区间求交；东半签收被 `HANDOVER_NOT_READY` 挡，西半内部仍 `startable` | pytest `test_west_received_then_east_interface_fails`；verify_api 第 12 节 |
+| **两个下游同时接同一区段** | 签收先 `SELECT … hv_segments … FOR UPDATE` 锁施工段，锁后重算区间重叠；第二个得到 `409 ALREADY_RECEIVED`，每段每工序仅一条 signed 接收责任 | pytest 含**双线程独立会话** `test_concurrent_sign_row_lock`；verify_api 用 `ThreadPoolExecutor` 对真实 uvicorn 打并发 HTTP，断言一成一拒 |
+| **分段边界更正** | `POST /segments/{id}/correct-boundary`：相邻 lot 同步移动、`boundary_rev+1`、写 `hv_boundary_corrections`；未签旧交接单作废（`cancelled`）；条带内已有 signed 单时必须 `confirm_responsibility_change=true` 并写责任变更台账 | pytest `test_boundary_correction` |
+| **缺一份检验** | 每工序必需检验（基层：压实度+弯沉；铺面：平整度+厚度；标线：逆反射+尺寸/厚度）；签收体检返回 `missing_inspections[].gaps`，补齐后同一交接单可签 | pytest `test_missing_one_inspection_blocks_then_supplement` |
+| **旧承包商迟到完工记录** | 范围已 signed 交出或承包商已撤场后再报验 → `disposition=late`，随附检验全部 `ignored`，不改变已验收/已接收/责任 | pytest `test_late_completion_record_from_old_contractor` |
+
+另有两个题面硬规则的专门用例：
+
+- **签署期间撤回检验**：交接单创建时快照 `[{id,version}]`；签收瞬间重校，撤回/改版即
+  `INSPECTION_WITHDRAWN`，单据永久置 `blocked`，必须按新结论重新发起——**旧签收被阻止**；
+- **已实际铺面后撤回/接口失败**：不回滚签收、不删除实际作业（**不能改回尚未施工**），
+  而是生成 `Defect` + `DefectImpact`（标注 `actual_work_exists`）+ `WorkCase` 停/续工处置单；
+  `pending/stopped` 阻挡开工，`continue`（评估后续工）放行但缺陷仍未闭、仍卡撤场。
+  新缺陷只沿工序依赖链对“已接收区间”求交生成影响，不冻结全项目。
+
+### 4A.4 唯一责任与最终撤场条件
+
+- `hv_responsibility_events` 只追加记录 指派 / 交接发起 / 交接签收 / 边界责任更正 / 责任变更 / 最终验收 / 撤场；
+- 同一区段同一 `to_trade` 不允许两张 signed 交接单（区间重叠 409），保证“每段各工序唯一责任”；
+- `GET /contractors/{id}/demob-precheck` 与撤场接口强制：无归属该承包商的未闭缺陷、
+  无关联待处置/停工工单、已完成范围全部交接下游（标线须有最终验收覆盖）、必需资料齐套；
+  不满足返回 `DEMOB_BLOCKED` 与具体 blockers。
+
+页面顶部“🧪 五大验证剧本一键自检”调用 `POST /api/handover/scenarios/run`，
+在带 `scenario` 标记的隔离段上真实执行 **6 组 24 个逐步断言**（含撤回/停续工组）并回显报告。
+
+---
+
 ## 5. 页面与操作走查
 
 | 页面 | 内容 |
@@ -152,6 +227,7 @@ revoked ──重新核发──▶ approved（R+1，清单全部重新确认；
 | 占道申请与审批 | 列表/状态筛选/新建（表单内实时预览防护与落入入口）；详情页批准选策略、驳回、临时撤销、重新核发 |
 | 申请详情 | ①布控逐项确认 ②班组进退场 ③通车核查 ④修订时间线与本许可回执流 |
 | 现场布控确认 | 跨许可的待确认清单、内联模拟器操作 |
+| **跨承包商分段交接** | **四层范围 SVG（批准占道/已验收/下游接收/实际作业 + 可开工、缺陷条带、接口桩号）、整段vs分段对比、报验/检验撤回、交接单签收、双方接口结论、边界更正、实际作业、新增占道、缺陷影响与停续工、责任台账、撤场核对、六大剧本一键自检** |
 | 班组进退场 | 签到、单人/一键清点退场、设备撤离、撤场门禁提示 |
 | 复核通车 | 联合组核查表、共享段、阻塞的具体人员/动作、签发联合确认、历史确认表 |
 | 布控模拟器 | 设备配置、指令队列、回执流、旧回执注入 |
@@ -179,41 +255,58 @@ revoked ──重新核发──▶ approved（R+1，清单全部重新确认；
 ### 6.1 后端自动化测试（真实 PostgreSQL 测试库 + FastAPI TestClient）
 
 ```bash
-cd /workspace/101/backend
+cd /workspace/101-feature-5/backend
 DATABASE_URL="postgresql+psycopg://ccdev:ccdev@127.0.0.1:5432/highway101_test" \
   .venv/bin/python -m pytest tests/ -q
 ```
 
-实际结果：**7 passed**。其中：
+实际结果：**17 passed**（基线 7 + feature-5 交接域 10，2026-11-27 实跑）。其中：
 
 - `tests/test_geometry.py`：1850–2550 / 2450–3050、精确联合 1200m、外包 1800–2600 / 2400–3100、
   联合 1300m、K1+820 差异、原子切分；
-- `tests/test_scenarios.py`：一个完整 E2E 用例覆盖上述全部五个验证点 + 职责分离 403 + 百米外包 E02。
+- `tests/test_scenarios.py`：一个完整 E2E 用例覆盖上述全部五个验证点 + 职责分离 403 + 百米外包 E02；
+- `tests/test_handover.py`（feature-5 新增，10 用例）：种子四层范围与 10:00/14:00 算例、
+  西半先接后东半接口失败的局部影响、双下游同段唯一接收（含双线程 `FOR UPDATE` 并发）、
+  边界更正与旧单作废、缺检验拦截/补齐、迟到完工 late+ignored、撤回阻断旧签收、
+  已铺面后撤回的缺陷影响与停续工处置（事实不可回滚）、跨界占道新增授权、
+  全工序链 + 最终验收 + 三承包商撤场。
 
-### 6.2 对真实运行服务的 50 项 HTTP 核验
+### 6.2 对真实运行服务的 70 项 HTTP 核验（含 feature-5 交接 20 项）
 
 ```bash
-cd /workspace/101/backend
+cd /workspace/101-feature-5/backend
 DATABASE_URL="postgresql+psycopg://ccdev:ccdev@127.0.0.1:5432/highway101" \
   .venv/bin/uvicorn app.main:app --port 8000 &
-/opt/python-3.12/bin/python3 /workspace/101/scripts/verify_api.py http://127.0.0.1:8000
+/opt/python-3.12/bin/python3 /workspace/101-feature-5/scripts/verify_api.py http://127.0.0.1:8000
 ```
 
 脚本先调用重置接口恢复基线，再走完全部流程。最近一次实际运行结果：
 
 ```
-结果：50 通过，0 失败
+结果：70 通过，0 失败
 ```
 
-覆盖：几何数值、C 第三车道并行、D 冲突 409、模拟器拒绝/重做/延迟确认、入口缺失 409、
+前 50 项覆盖：几何数值、C 第三车道并行、D 冲突 409、模拟器拒绝/重做/延迟确认、入口缺失 409、
 共享段引用数 2 与 1200m、撤销/重核/stale、人员 6 人与设备 5 台阻塞明细、A 先撤阻塞通车、
 联合通车与区段释放、C 不受影响、duplicate 幂等、幽灵修订 stale、K1+820/E02 外包入清单。
 
+第 12 节新增 20 项交接核验：题眼四层范围数值、10:00/14:00 对比、东半接口未齐 409→补乙方结论→签收、
+接收范围扩为 1000–2000、`/scenarios/run` 六组 24 断言全 ok、HTTP 缺检验 409、
+跨界 `OUTSIDE_OCCUPANCY`→新增范围后 `FACE_NOT_READY`、
+**ThreadPoolExecutor 对真实服务并发签收的一成一拒与 signed 唯一**、迟到包 late/ignored。
+
 ### 6.3 前端验证
 
-- `npm run build`（Vite 生产构建）实际成功，全部 SFC 编译通过；
-- `node scripts/ui-ssr-smoke.mjs` 用 Vite SSR + 真实 `/api/board` 数据渲染全部 8 个视图与路段图，
-  实际输出 **SSR_SMOKE_OK**（含 SVG 共享段/入口/引用断言）；
+- `npm run build`（Vite 生产构建）实际成功，全部 SFC 编译通过（含新增 `HandoverBoard.vue` / `HandoverChart.vue`，2026-11-27 实跑）；
+- `node scripts/ui-ssr-smoke.mjs` 用 Vite SSR + 真实 `/api/board` 与 `/api/handover/board`
+  数据渲染全部 9 个视图、路段图与交接四层范围图，实际输出 **SSR_SMOKE_OK（18 项断言全过）**，
+  新增断言覆盖 HandoverBoard 渲染、题眼桩号、四层范围标签、JK-1500 接口与剧本入口、HandoverChart SVG；
+- `npm run dev` 实际启动，`http://127.0.0.1:5180/` 返回 200、SFC 经 Vite 转换 200、`/api/handover/board` 代理 200；
+- 基线交付时曾用 Playwright + headless Chromium 做过真实点击走查（见下）；**feature-5 新页面本轮未跑浏览器像素级点击**，
+  其点击链路改由“SSR 全量模板表达式 + `test_handover.py` HTTP 用例 + verify_api.py 真实 HTTP/并发”共同保证。
+
+<details><summary>基线 Playwright 走查记录（0-1 交付，历史记录）</summary>
+
 - `npm run dev` 实际启动，`http://127.0.0.1:5180/` 返回页面且 `/api/health` 代理正常；
 - 另用 Playwright + headless Chromium 做了**真实点击走查**（评测容器无 sudo，通过 `apt-get download`
   本地解包补齐 `libatk/libgbm/libdrm` 等依赖、放置文泉驿字体后执行），实测通过的交互链：
@@ -225,23 +318,28 @@ DATABASE_URL="postgresql+psycopg://ccdev:ccdev@127.0.0.1:5432/highway101" \
   新增重叠申请时旧粗粒度区段未删除而与新原子区段重叠显示（修复为拓扑细化时删除重建，
   并补齐外键 `ON DELETE SET NULL/CASCADE`）。
 
+</details>
+
 ---
 
 ## 7. 目录结构
 
 ```
-/workspace/101
+/workspace/101-feature-5
 ├── docker-compose.yml          # db + backend + frontend(nginx) 一键启动
 ├── .env.example
 ├── scripts/verify_api.py       # 50 项 HTTP 场景核验（纯标准库）
 ├── backend/
 │   ├── Dockerfile  requirements.txt
 │   ├── app/
-│   │   ├── main.py  config.py  db.py  models.py  security.py
-│   │   ├── serializers.py  seed.py
+│   │   ├── main.py  config.py  db.py  models.py  handover_models.py  security.py
+│   │   ├── serializers.py  handover_seed.py  seed.py
 │   │   ├── routers/            # auth/permits/field/crew/review/simulator/board
+│   │   │                       # + handover（跨承包商分段交接 22 端点）
 │   │   └── services/           # geometry(纯函数) / zones(引用对账) /
-│   │                           # receipts(幂等+判旧) / planning / workflow
+│   │                           # receipts(幂等+判旧) / planning / workflow /
+│   │                           # handover(区间计算+签收锁+影响/撤场规则) /
+│   │                           # handover_board(聚合) / hv_scenarios(剧本自检)
 │   └── tests/                  # pytest 7 项
 └── frontend/
     ├── Dockerfile  nginx.conf  vite.config.js
@@ -249,5 +347,7 @@ DATABASE_URL="postgresql+psycopg://ccdev:ccdev@127.0.0.1:5432/highway101" \
     └── src/
         ├── App.vue AppLayout.vue router.js store.js api.js toast.js
         ├── components/RoadDiagram.vue ChecklistPanel.vue CrewPanel.vue OpeningPanel.vue
+        │                   # + HandoverChart.vue（四层范围/缺陷/接口 SVG）
         └── views/              # Login/Dashboard/Permits/PermitDetail/Field/Crew/Review/Simulator
+                                # + HandoverBoard（现场交接页 /#/handover）
 ```

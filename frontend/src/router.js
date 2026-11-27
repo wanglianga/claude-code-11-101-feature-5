@@ -12,6 +12,7 @@ const routes = [
       { path: 'permits', component: () => import('./views/Permits.vue') },
       { path: 'permits/:id', component: () => import('./views/PermitDetail.vue') },
       { path: 'field', component: () => import('./views/FieldBoard.vue') },
+      { path: 'handover', component: () => import('./views/HandoverBoard.vue') },
       { path: 'crew', component: () => import('./views/CrewBoard.vue') },
       { path: 'review', component: () => import('./views/ReviewBoard.vue') },
       { path: 'simulator', component: () => import('./views/Simulator.vue') },

@@ -65,6 +65,10 @@ const accounts = [
   { u: 'crew', label: '班组长 王强（一班）' },
   { u: 'crew3', label: '班组长 陈丽（三班）' },
   { u: 'reviewer', label: '复核员 郑衡' },
+  { u: 'hbase', label: '基层承包商 赵培基' },
+  { u: 'hpave', label: '铺面承包商 陆青' },
+  { u: 'hpave2', label: '第二铺面单位 唐捷（并发接收演示）' },
+  { u: 'hmark', label: '标线承包商 白画' },
 ]
 
 function quick(u) {

@@ -12,6 +12,7 @@ from datetime import datetime, timedelta
 from sqlalchemy import select
 
 from .db import Base, SessionLocal, engine
+from . import handover_models  # noqa: F401  注册 hv_* 表到 Base.metadata
 from .models import Entrance, Permit, Road, Team, User, Worker
 from .security import hash_password
 
@@ -126,6 +127,11 @@ def seed_baseline(db) -> dict:
         )
 
     db.commit()
+
+    # feature-5：跨承包商分段交接演示数据（承包商账号 JD-2026-05 题眼算例）
+    from .handover_seed import seed_handover
+
+    seed_handover(db, road)
     return {"road_id": road.id}
 
 
